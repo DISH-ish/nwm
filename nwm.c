@@ -1,9 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <X11/keysym.h>
 #include <X11/Xatom.h>
@@ -15,7 +17,8 @@
 #define MOUSEMASK    (BUTTONMASK|PointerMotionMask)
 #define CLEANMASK(m) ((m) & ~(numlockmask|LockMask) & \
 	(ShiftMask|ControlMask|Mod1Mask|Mod2Mask|Mod3Mask|Mod4Mask|Mod5Mask))
-#define VIS(c)       ((c)->tags & ts[sg])
+#define VIS(c)       ((c)->tags & (ts[sg]|pk))
+#define ELIG(c)      (VIS(c) && !(c)->isfloating)
 #define W(c)         ((c)->w + ((c)->bw << 1))
 #define H(c)         ((c)->h + ((c)->bw << 1))
 #define TM           ((1u << LEN(tags)) - 1)
@@ -34,17 +37,23 @@ typedef struct { unsigned int click, mask, button; void (*fn)(const A*); A arg; 
 typedef struct { unsigned int mod; KeySym key; void (*fn)(const A*); A arg; } K;
 typedef struct { void (*ar)(void); } L;
 typedef struct C C;
+typedef struct N N;
 
 struct C {
 	float mina, maxa;
 	int x, y, w, h, oldx, oldy, oldw, oldh;
+	int ax, ay, aw, ah, fx, fy, fw, fh;
 	int basew, baseh, incw, inch, maxw, maxh, minw, minh;
 	int bw, oldbw;
 	unsigned int tags;
 	unsigned int isfixed:1, isfloating:1, isurgent:1, neverfocus:1, oldstate:1, isfullscreen:1, hintsvalid:1;
+	unsigned int anim:1, fresh:1, hid:1, sl:2;
+	double at0;
 	C *next, *snext;
 	Window win;
 };
+
+struct N { N *a, *b, *par; C *c; };
 
 enum { ClkClientWin, ClkRootWin };
 enum { NetWMState, NetWMFullscreen, NetActiveWindow,
@@ -119,6 +128,37 @@ static int  xerror(Display*, XErrorEvent*);
 static int  xe0(Display*, XErrorEvent*);
 static int  xerrorstart(Display*, XErrorEvent*);
 static void zoom(const A*);
+static int  animact(void);
+static double animnow(void);
+static void animtick(void);
+static void applygeom(C*, int, int, int, int);
+static void dwdrop(C*);
+static void dwindle(void);
+static void dwswap(C*, C*);
+static void *ecalloc(size_t, size_t);
+static void hide(C*);
+static void hover(Window);
+static int  lerp(int, int, double);
+static int  lowtag(unsigned int);
+static N   *nfind(N*, C*);
+static N   *nfirst(N*);
+static void nfreetree(N*);
+static N   *nlast(N*);
+static void nlay(N*, int, int, int, int);
+static void nrm(N**, N*);
+static N   *nstale(N*);
+static void nsplit(N**, N*, C*);
+static void pintag(const A*);
+static void ptrfocus(void);
+static void pwarp(void);
+static void swapcl(C*, C*);
+static void swpdir(const A*);
+static void tagsend(C*, int);
+static void tagslide(unsigned int);
+static void tglpeek(const A*);
+static void tsfinish(void);
+static void tsreset(C*);
+static int  tsstep(void);
 
 static Display      *d;
 static Window        r, wmcheck;
@@ -134,6 +174,11 @@ static const L      *lt[2];
 static unsigned long nborder, sborder, uborder;
 static int         (*xerrorxlib)(Display*, XErrorEvent*);
 static Time          ltime = CurrentTime;
+static unsigned int  pk, pt;
+static N           **roots;
+static C            *warpc;
+static int           animon, tsact, tsdir;
+static double        tsat0;
 
 static void (*handler[LASTEvent])(XEvent*) = {
 	[ButtonPress]      = bp,
@@ -160,6 +205,329 @@ die(const char *fmt, ...) {
 	fputc('\n', stderr);
 	if (d) XCloseDisplay(d);
 	exit(1);
+}
+
+static void *
+ecalloc(size_t n, size_t z) {
+	void *p;
+	if (!(p = calloc(n, z))) die("nwm: calloc");
+	return p;
+}
+
+static double
+animnow(void) {
+	struct timespec tp;
+	clock_gettime(CLOCK_MONOTONIC, &tp);
+	return tp.tv_sec * 1000.0 + tp.tv_nsec / 1e6;
+}
+
+static int
+lerp(int a, int b, double e) {
+	double v = a + (b - a) * e;
+	return (int)(v + (v < 0 ? -0.5 : 0.5));
+}
+
+static void
+applygeom(C *c, int x, int y, int w, int h) {
+	XWindowChanges wc;
+	c->ax = x; c->ay = y; c->aw = w; c->ah = h;
+	wc.x = x; wc.y = y; wc.width = w; wc.height = h; wc.border_width = c->bw;
+	XConfigureWindow(d, c->win, CWX|CWY|CWWidth|CWHeight|CWBorderWidth, &wc);
+}
+
+static void hide(C *c) { XMoveWindow(d, c->win, -(W(c) + sw), c->y); }
+
+static int
+animact(void) {
+	C *c;
+	if (tsact) return 1;
+	for (c = cs; c; c = c->next) if (c->anim) return 1;
+	return 0;
+}
+
+static void
+hover(Window w) {
+	C *c = wintoc(w);
+	if (!c || c == s) return;
+	if (s && s->isfullscreen) return;
+	if (c->isfullscreen) return;
+	if (s && s->isfloating && !c->isfloating && lt[li]->ar) return;
+	fc(c);
+	rst();
+}
+
+static void
+ptrfocus(void) {
+	Window rw, cw;
+	int di;
+	unsigned int dui;
+	if (XQueryPointer(d, r, &rw, &cw, &di, &di, &di, &di, &dui) && cw) hover(cw);
+}
+
+static void
+pwarp(void) {
+	C *c = warpc;
+	warpc = NULL;
+	if (c) XWarpPointer(d, None, r, 0, 0, 0, 0, c->x + W(c) / 2, c->y + H(c) / 2);
+}
+
+static void
+tsreset(C *c) {
+	c->sl = 0;
+	if (VIS(c)) XMoveWindow(d, c->win, c->ax, c->ay);
+	else        hide(c);
+}
+
+static void
+tsfinish(void) {
+	C *c;
+	if (!tsact) return;
+	tsact = 0;
+	for (c = cs; c; c = c->next) if (c->sl) tsreset(c);
+}
+
+static int
+tsstep(void) {
+	double t = (animnow() - tsat0) / (double)tagms, e;
+	int off;
+	C *c;
+	if (t > 1.0) t = 1.0;
+	e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+	for (c = cs; c; c = c->next) {
+		if (!c->sl) continue;
+		if (t >= 1.0) { tsreset(c); continue; }
+		off = c->sl == 1 ? (int)(tsdir * sw * (1.0 - e)) : (int)(-tsdir * sw * e);
+		XMoveWindow(d, c->win, c->ax + off, c->ay);
+	}
+	if (t >= 1.0) { tsact = 0; return 0; }
+	return 1;
+}
+
+static int
+lowtag(unsigned int t) {
+	int i = 0;
+	while (t && !(t & 1)) { t >>= 1; i++; }
+	return i;
+}
+
+static void
+tagslide(unsigned int old) {
+	unsigned int nw = ts[sg] | pk;
+	int lo = lowtag(old), ln = lowtag(nw), any = 0, wasv, isv;
+	C *c;
+	if (tagms <= 0 || old == nw) return;
+	for (c = cs; c; c = c->next) {
+		wasv = !!(c->tags & old);
+		isv  = !!VIS(c);
+		c->sl = 0;
+		if (isv && !wasv)      c->sl = 1;
+		else if (!isv && wasv) c->sl = 2;
+		any |= c->sl;
+	}
+	if (!any) return;
+	tsdir = (lo != ln ? ln > lo : nw > old) ? 1 : -1;
+	tsat0 = animnow();
+	tsact = 1;
+	tsstep();
+}
+
+static void
+tagsend(C *c, int wasvis) {
+	unsigned int cur = ts[sg];
+	int lo = lowtag(cur), ln = lowtag(c->tags);
+	if (tagms <= 0 || !wasvis || VIS(c)) return;
+	c->sl = 2;
+	tsdir = (lo != ln ? ln > lo : c->tags > cur) ? -1 : 1;
+	tsat0 = animnow();
+	tsact = 1;
+	tsstep();
+}
+
+static void
+animtick(void) {
+	C *c;
+	double now = animnow(), t, e;
+	for (c = cs; c; c = c->next) {
+		if (!c->anim) continue;
+		t = (now - c->at0) / (double)animms;
+		if (t >= 1.0) {
+			c->anim = 0;
+			applygeom(c, c->x, c->y, c->w, c->h);
+			continue;
+		}
+		e = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+		applygeom(c, lerp(c->fx, c->x, e), lerp(c->fy, c->y, e),
+			MAX(1, lerp(c->fw, c->w, e)), MAX(1, lerp(c->fh, c->h, e)));
+	}
+	if (tsact) tsstep();
+	if (!animact()) {
+		if (warpc) pwarp();
+		else       ptrfocus();
+	}
+	XFlush(d);
+}
+
+static N *
+nfind(N *n, C *c) {
+	N *f;
+	if (!n) return NULL;
+	if (n->c) return n->c == c ? n : NULL;
+	return (f = nfind(n->a, c)) ? f : nfind(n->b, c);
+}
+
+static N *
+nstale(N *n) {
+	N *f;
+	if (!n) return NULL;
+	if (n->c) return ELIG(n->c) ? NULL : n;
+	return (f = nstale(n->a)) ? f : nstale(n->b);
+}
+
+static N *nfirst(N *n) { while (n && !n->c) n = n->a; return n; }
+static N *nlast(N *n)  { while (n && !n->c) n = n->b; return n; }
+
+static void
+nfreetree(N *n) {
+	if (!n) return;
+	nfreetree(n->a);
+	nfreetree(n->b);
+	free(n);
+}
+
+static void
+nrm(N **root, N *l) {
+	N *p = l->par, *sib, *gp;
+	if (!p) { *root = NULL; free(l); return; }
+	sib = (p->a == l) ? p->b : p->a;
+	gp = p->par;
+	sib->par = gp;
+	if (!gp)             *root = sib;
+	else if (gp->a == p) gp->a = sib;
+	else                 gp->b = sib;
+	free(l);
+	free(p);
+}
+
+static void
+nsplit(N **root, N *at, C *c) {
+	N *l = ecalloc(1, sizeof *l), *p;
+	l->c = c;
+	if (!at) { *root = l; return; }
+	p = ecalloc(1, sizeof *p);
+	p->par = at->par;
+	if (!at->par)              *root = p;
+	else if (at->par->a == at) at->par->a = p;
+	else                       at->par->b = p;
+	p->a = at; p->b = l;
+	at->par = p; l->par = p;
+}
+
+static void
+nlay(N *n, int x, int y, int w, int h) {
+	int g = gappx, aw, ah, bw2;
+	if (n->c) {
+		bw2 = n->c->bw << 1;
+		rs(n->c, x, y, MAX(1, w - bw2), MAX(1, h - bw2), 0);
+	} else if (w >= h) {
+		aw = (int)((float)(w - g) * mf);
+		nlay(n->a, x, y, aw, h);
+		nlay(n->b, x + aw + g, y, w - aw - g, h);
+	} else {
+		ah = (int)((float)(h - g) * mf);
+		nlay(n->a, x, y, w, ah);
+		nlay(n->b, x, y + ah + g, w, h - ah - g);
+	}
+}
+
+static void
+dwswap(C *a, C *b) {
+	N *la = nfind(roots[ts[sg]], a), *lb = nfind(roots[ts[sg]], b);
+	if (la && lb) { la->c = b; lb->c = a; }
+}
+
+static void
+dwdrop(C *c) {
+	unsigned int i;
+	N *l;
+	for (i = 0; i <= TM; i++)
+		if (roots[i] && (l = nfind(roots[i], c))) nrm(&roots[i], l);
+}
+
+static void
+dwindle(void) {
+	N **rt = &roots[ts[sg]], *l;
+	C *c, *t, *f;
+	int g = gappx;
+	while ((l = nstale(*rt))) nrm(rt, l);
+	for (c = nextt(cs); c; c = nextt(c->next)) {
+		if (nfind(*rt, c)) continue;
+		for (f = NULL, t = st; t; t = t->snext)
+			if (ELIG(t) && nfind(*rt, t)) { f = t; break; }
+		nsplit(rt, f ? nfind(*rt, f) : nlast(*rt), c);
+	}
+	if (*rt) nlay(*rt, wx + g, wy + g, ww - 2*g, wh - 2*g);
+}
+
+static void
+swapcl(C *a, C *b) {
+	C **pa = &cs, **pb = &cs;
+	while (*pa != a) pa = &(*pa)->next;
+	while (*pb != b) pb = &(*pb)->next;
+	if (a->next == b) {
+		a->next = b->next; b->next = a; *pa = b;
+	} else if (b->next == a) {
+		b->next = a->next; a->next = b; *pb = a;
+	} else {
+		C *t = a->next;
+		a->next = b->next; b->next = t;
+		*pa = b; *pb = a;
+	}
+}
+
+static void
+swpdir(const A *arg) {
+	C *c, *best = NULL;
+	long score, bests = 0;
+	int scx, scy, dx, dy, prim, perp;
+	if (!s || s->isfloating || s->isfullscreen || !lt[li]->ar) return;
+	scx = s->x + W(s) / 2; scy = s->y + H(s) / 2;
+	for (c = nextt(cs); c; c = nextt(c->next)) {
+		if (c == s) continue;
+		dx = c->x + W(c) / 2 - scx;
+		dy = c->y + H(c) / 2 - scy;
+		switch (arg->i) {
+		case 0:  prim = -dx; perp = abs(dy); break;
+		case 1:  prim =  dx; perp = abs(dy); break;
+		case 2:  prim = -dy; perp = abs(dx); break;
+		default: prim =  dy; perp = abs(dx); break;
+		}
+		if (prim <= 0) continue;
+		score = (long)prim + 2L * perp;
+		if (!best || score < bests) { best = c; bests = score; }
+	}
+	if (!best) return;
+	swapcl(s, best);
+	if (lt[li]->ar == dwindle) dwswap(s, best);
+	warpc = s;
+	ar();
+	if (!animact()) pwarp();
+}
+
+static void
+tglpeek(const A *arg) {
+	unsigned int t = arg->ui & TM & ~ts[sg], old = ts[sg] | pk;
+	if (!t) return;
+	pk = (pk & t) == t ? pk & ~t : pk | t;
+	fc(NULL); ar(); tagslide(old);
+}
+
+static void
+pintag(const A *arg) {
+	unsigned int t;
+	if (arg->ui == ~0u) { pt = 0; return; }
+	t = arg->ui ? arg->ui & TM : ts[sg];
+	if (!t) return;
+	pt = pt == t ? 0 : t;
 }
 
 static int
@@ -199,8 +567,11 @@ aph(C *c, int *x, int *y, int *w, int *h, int i) {
 
 static void
 ar(void) {
+	C *c;
+	tsfinish();
 	shide(st);
-	if (lt[li]->ar) lt[li]->ar();
+	if (lt[li]->ar) { animon = 1; lt[li]->ar(); animon = 0; }
+	for (c = cs; c; c = c->next) c->fresh = 0;
 	rst();
 }
 
@@ -253,6 +624,8 @@ cleanup(void) {
 		free(c);
 	}
 	s = st = NULL;
+	for (i = 0; i <= TM; i++) nfreetree(roots[i]);
+	free(roots);
 	XUngrabKey(d, AnyKey, AnyModifier, r);
 	for (i = 0; i < 3; i++) XFreeCursor(d, cursor[i]);
 	XDeleteProperty(d, r, netatom[NetClientList]);
@@ -311,6 +684,7 @@ cfgreq(XEvent *e) {
 		if (ev->value_mask & CWHeight) { c->oldh = c->h; c->h = ev->height; }
 		if (VIS(c)) {
 			XMoveResizeWindow(d, c->win, c->x, c->y, c->w, c->h);
+			c->ax = c->x; c->ay = c->y; c->aw = c->w; c->ah = c->h;
 			if (c->isfloating) XRaiseWindow(d, c->win);
 		} else {
 			cfgnt(c);
@@ -343,17 +717,11 @@ detachstack(C *c) {
 static void
 entnot(XEvent *e) {
 	XCrossingEvent *ev = &e->xcrossing;
-	C *c;
 	if ((ev->mode != NotifyNormal || ev->detail == NotifyInferior) && ev->window != r)
 		return;
 	ltime = ev->time;
-	c = wintoc(ev->window);
-	if (!c || c == s) return;
-	if (s && s->isfullscreen) return;
-	if (c->isfullscreen) return;
-	if (s && s->isfloating && !c->isfloating && lt[li]->ar) return;
-	fc(c);
-	rst();
+	if (animact()) return;
+	hover(ev->window);
 }
 
 static void
@@ -491,9 +859,11 @@ mg(Window w, XWindowAttributes *wa) {
 	c->w     = c->oldw = wa->width;
 	c->h     = c->oldh = wa->height;
 	c->oldbw = wa->border_width;
+	c->ax = wa->x; c->ay = wa->y; c->aw = wa->width; c->ah = wa->height;
+	c->fresh = 1;
 	updsz(c);
 	updwmh(c);
-	c->tags = ts[sg];
+	c->tags = pt ? pt : ts[sg];
 	if (XGetTransientForHint(d, w, &trans) && (t = wintoc(trans)))
 		c->tags = t->tags;
 	c->bw = borderpx;
@@ -614,13 +984,22 @@ rs(C *c, int x, int y, int w, int h, int i) {
 
 static void
 rcl(C *c, int x, int y, int w, int h) {
-	XWindowChanges wc;
+	int an = animon && animms > 0 && !c->fresh
+		&& (x != c->ax || y != c->ay || w != c->aw || h != c->ah);
+	if (animon && c->anim && x == c->x && y == c->y && w == c->w && h == c->h)
+		return;
 	c->oldx = c->x; c->x = x;
 	c->oldy = c->y; c->y = y;
 	c->oldw = c->w; c->w = w;
 	c->oldh = c->h; c->h = h;
-	wc.x = x; wc.y = y; wc.width = w; wc.height = h; wc.border_width = c->bw;
-	XConfigureWindow(d, c->win, CWX|CWY|CWWidth|CWHeight|CWBorderWidth, &wc);
+	if (an) {
+		c->fx = c->ax; c->fy = c->ay; c->fw = c->aw; c->fh = c->ah;
+		c->at0 = animnow();
+		c->anim = 1;
+		return;
+	}
+	c->anim = 0;
+	applygeom(c, x, y, w, h);
 }
 
 static void
@@ -685,10 +1064,24 @@ rst(void) {
 static void
 run(void) {
 	XEvent ev;
+	struct pollfd pf;
+	double now, last = 0;
+	pf.fd = ConnectionNumber(d);
+	pf.events = POLLIN;
 	XSync(d, False);
-	while (running && !XNextEvent(d, &ev))
+	while (running) {
+		if (animact()) {
+			now = animnow();
+			if (now - last >= FRAMERATE) { animtick(); last = now = animnow(); }
+			if (!XPending(d)) {
+				poll(&pf, 1, FRAMERATE - (int)(now - last) > 0 ? FRAMERATE - (int)(now - last) : 1);
+				continue;
+			}
+		}
+		if (XNextEvent(d, &ev)) break;
 		if (!XFilterEvent(&ev, None) && ev.type < LASTEvent && handler[ev.type])
 			handler[ev.type](&ev);
+	}
 }
 
 static void
@@ -861,6 +1254,7 @@ setup(void) {
 	ts[0] = ts[1] = 1;
 	mf  = mfact;
 	nm  = nmaster;
+	roots = ecalloc(TM + 1, sizeof *roots);
 	lt[0] = &layouts[0];
 	lt[1] = &layouts[1 % LEN(layouts)];
 
@@ -887,10 +1281,13 @@ static void
 shide(C *c) {
 	for (; c; c = c->snext) {
 		if (VIS(c)) {
-			if ((!lt[li]->ar || c->isfloating) && !c->isfullscreen)
+			if (c->hid) { c->hid = 0; c->fresh = 1; }
+			if (!lt[li]->ar || c->isfloating)
 				rcl(c, c->x, c->y, c->w, c->h);
 		} else {
-			XMoveWindow(d, c->win, -(W(c) + sw), c->y);
+			c->anim = 0;
+			c->hid = 1;
+			if (c->sl != 2) hide(c);
 		}
 	}
 }
@@ -912,7 +1309,15 @@ spawn(const A *arg) {
 	}
 }
 
-static void tag(const A *arg) { if (s && arg->ui & TM) { s->tags = arg->ui & TM; fc(NULL); ar(); } }
+static void
+tag(const A *arg) {
+	C *c = s;
+	int wasvis;
+	if (!c || !(arg->ui & TM)) return;
+	wasvis = !!VIS(c);
+	c->tags = arg->ui & TM;
+	fc(NULL); ar(); tagsend(c, wasvis);
+}
 
 static void
 tile(void) {
@@ -954,14 +1359,18 @@ static void tglfs(const A *arg) { (void)arg; if (s) setfs(s, !s->isfullscreen); 
 static void
 tgltag(const A *arg) {
 	unsigned int t;
-	if (!s || !(t = s->tags ^ (arg->ui & TM))) return;
-	s->tags = t; fc(NULL); ar();
+	C *c = s;
+	int wasvis;
+	if (!c || !(t = c->tags ^ (arg->ui & TM))) return;
+	wasvis = !!VIS(c);
+	c->tags = t;
+	fc(NULL); ar(); tagsend(c, wasvis);
 }
 
 static void
 tglview(const A *arg) {
-	unsigned int t = ts[sg] ^ (arg->ui & TM);
-	if (t) { ts[sg] = t; fc(NULL); ar(); }
+	unsigned int t = ts[sg] ^ (arg->ui & TM), old = ts[sg] | pk;
+	if (t) { pk = 0; ts[sg] = t; fc(NULL); ar(); tagslide(old); }
 }
 
 static void
@@ -974,6 +1383,8 @@ unfcs(C *c) {
 static void
 unmng(C *c, int destroyed) {
 	XWindowChanges wc;
+	dwdrop(c);
+	if (warpc == c) warpc = NULL;
 	detach(c); detachstack(c);
 	if (!destroyed) {
 		wc.border_width = c->oldbw;
@@ -1092,11 +1503,19 @@ updwmh(C *c) {
 
 static void
 view(const A *arg) {
-	if ((arg->ui & TM) == ts[sg]) return;
-	if (!(arg->ui & TM) && ts[0] == ts[1]) return;
-	sg ^= 1;
-	if (arg->ui & TM) ts[sg] = arg->ui & TM;
-	fc(NULL); ar();
+	unsigned int old = ts[sg] | pk;
+	if (!pk) {
+		if ((arg->ui & TM) == ts[sg]) return;
+		if (!(arg->ui & TM) && ts[0] == ts[1]) return;
+	}
+	if (pk && (!(arg->ui & TM) || (arg->ui & TM) == ts[sg])) {
+		pk = 0;
+	} else {
+		pk = 0;
+		sg ^= 1;
+		if (arg->ui & TM) ts[sg] = arg->ui & TM;
+	}
+	fc(NULL); ar(); tagslide(old);
 }
 
 static C *wintoc(Window w) { C *c; for (c = cs; c; c = c->next) if (c->win == w) return c; return NULL; }
@@ -1120,7 +1539,13 @@ static void
 zoom(const A *arg) {
 	(void)arg;
 	C *c = s;
+	N *f;
 	if (!lt[li]->ar || !c || c->isfloating) return;
+	if (lt[li]->ar == dwindle) {
+		f = nfirst(roots[ts[sg]]);
+		if (f && f->c != c) { dwswap(c, f->c); ar(); }
+		return;
+	}
 	if (c == nextt(cs) && !(c = nextt(c->next))) return;
 	pop(c);
 }

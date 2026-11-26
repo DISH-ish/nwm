@@ -84,10 +84,14 @@ If you already run a patched dwm, `nwm` is roughly what you end up with after ap
 
 | Category | Details |
 |---|---|
-| Layouts | Tiling (master/stack), floating, monocle |
+| Layouts | Tiling (master/stack), floating, monocle, dwindle (binary split tree) |
 | Workspaces | 9 tags via bitmasks; windows may carry multiple tags |
 | Mouse support | Move, resize, toggle floating via modifier + button |
 | Gaps | Configurable `gappx` on all sides |
+| Animations | Eased glide for tiled windows (`animms`) and a slide on tag switches (`tagms`); `0` turns each off |
+| Swap by direction | `Mod + arrows` swaps the focused window with its neighbour in that direction |
+| Tag peek | Temporarily overlay another tag's windows on the current view |
+| Spawn pin | New windows open on a chosen tag regardless of the tag you are viewing |
 | Borders | Inactive, focused, and urgent colors at compile time |
 | Fullscreen | Toggle via keybind or `_NET_WM_STATE_FULLSCREEN` |
 | Urgent hints | `XUrgencyHint` and `_NET_ACTIVE_WINDOW` handled |
@@ -231,10 +235,12 @@ The default modifier is **Super (Win)**. To use Alt instead, change `#define MOD
 | `Mod + l` | Grow master area by 5% |
 | `Mod + i` | Increase master window count |
 | `Mod + o` | Decrease master window count |
-| `Mod + Space` | Promote focused window to master |
+| `Mod + Space` | Promote focused window to master (dwindle: swap into the first slot) |
+| `Mod + Left/Right/Up/Down` | Swap focused window with the nearest tiled window in that direction |
 | `Mod + t` | Tiling layout |
 | `Mod + f` | Floating layout |
 | `Mod + m` | Monocle layout |
+| `Mod + w` | Dwindle layout (see below) |
 | `Mod + F11` | Toggle fullscreen |
 | `Mod + Shift + Space` | Toggle floating for focused window |
 | `Mod + q` | Kill focused window |
@@ -251,6 +257,11 @@ The default modifier is **Super (Win)**. To use Alt instead, change `#define MOD
 | `Mod + 0` | View all tags |
 | `Mod + Shift + 0` | Assign focused window to all tags |
 | `Mod + Tab` | Return to previous tag view (XOR two-slot) |
+| `Mod + Alt + 1-9` | Peek: toggle that tag's windows on top of the current view |
+| `Mod + Alt + 0` | Peek at every tag |
+| `Mod + Ctrl + Alt + 1-9` | Spawn pin: new windows open on that tag (press again to unpin) |
+| `` Mod + Ctrl + Alt + ` `` | Pin the current view as the spawn tag |
+| `Mod + Ctrl + Alt + 0` | Clear the spawn pin |
 
 > [!NOTE]
 > `Mod+Tab` is not a simple "previous tag" shortcut. It uses the same two-slot XOR mechanism as layout switching - it always restores the exact tag bitmask that was active before the last view change, including combined multi-tag views.
@@ -266,6 +277,18 @@ The default modifier is **Super (Win)**. To use Alt instead, change `#define MOD
 Dragging or resizing a tiled window beyond `snap` pixels from its position automatically makes it floating. The `snap` threshold is configurable in `nwm.h`.
 
 All bindings are defined in the `keys[]` and `buttons[]` arrays in `nwm.h`.
+
+### Dwindle, peek and spawn pin
+
+**Dwindle** (`Mod + w`) is a Hyprland-style binary split layout. Each tag selection keeps its own split tree. A new window splits the slot of the window that was focused when it opened and goes to its right or bottom; every split runs along the longer side of its area at ratio `mfact` (`Mod + h` / `Mod + l` change it for all splits at once). Closing a window hands its slot to its sibling. Floating a window removes it from the tree. `nmaster` does not apply. Switching to dwindle with windows already open builds the tree from the focus order, so open windows in the order you want them split if the shape matters.
+
+**Peek** overlays another tag's windows on the current view without changing it. Any view change (`Mod + 1-9`, `Mod + Tab`, ...) drops it. There is no bar, so nothing marks a peeked tag other than its windows appearing.
+
+**Spawn pin** makes every new window open on the pinned tag instead of the viewed one, useful to keep a browser or terminal flood out of your working tag. Dialogs still open on their parent's tag. The pin has no on-screen indicator; clear it with `Mod + Ctrl + Alt + 0`.
+
+### Animations
+
+Tiled windows glide to their new geometry (ease-out, `animms` ms) when the layout changes, and a tag switch slides windows out and in (`tagms` ms). Fullscreen changes, floating windows and mouse drags are never animated. On X11 each step is a real `XConfigureWindow`, so heavy clients redraw at every step and a compositor-less setup can tear; set `animms` and `tagms` to `0` in `nwm.h` to turn animations off. Focus-follows-mouse is held back while an animation runs and re-synced to the window under the pointer when it ends.
 
 ---
 
@@ -288,6 +311,8 @@ All bindings are defined in the `keys[]` and `buttons[]` arrays in `nwm.h`.
 | `snap` | `16` | Edge snap / float-on-drag threshold in pixels |
 | `attachbottom` | `0` | Set to `1` to append new windows at bottom of stack |
 | `focusonopen` | `1` | Set to `0` to keep focus on the current window when a new one opens |
+| `animms` | `120` | Tiled-window glide length in ms, `0` = off |
+| `tagms` | `180` | Tag-switch slide length in ms, `0` = off |
 
 ### Modifier Key
 

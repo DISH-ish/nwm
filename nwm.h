@@ -3,7 +3,9 @@
 	{ MODKEY, KEY, view, {.ui = 1 << TAG} }, \
 	{ MODKEY|ControlMask, KEY, tglview, {.ui = 1 << TAG} }, \
 	{ MODKEY|ShiftMask, KEY, tag, {.ui = 1 << TAG} }, \
-	{ MODKEY|ControlMask|ShiftMask, KEY, tgltag, {.ui = 1 << TAG} },
+	{ MODKEY|ControlMask|ShiftMask, KEY, tgltag, {.ui = 1 << TAG} }, \
+	{ MODKEY|Mod1Mask, KEY, tglpeek, {.ui = 1 << TAG} }, \
+	{ MODKEY|ControlMask|Mod1Mask, KEY, pintag, {.ui = 1 << TAG} },
 
 static const unsigned int borderpx = 2;
 static const unsigned int gappx = 6;
@@ -12,6 +14,8 @@ static const int          attachbottom = 0;
 static const int          focusonopen = 1;
 static const float        mfact = 0.5;
 static const int          nmaster = 1;
+static const int          animms = 120;
+static const int          tagms = 180;
 
 static const char colnb[] = "#0D2626";
 static const char colsb[] = "#33B1B7";
@@ -23,6 +27,7 @@ static const L layouts[] = {
 	{ tile    },
 	{ NULL    },
 	{ monocle },
+	{ dwindle },
 };
 
 static const char *termcmd[]  = { "st", NULL };
@@ -39,15 +44,23 @@ static const K keys[] = {
 	{ MODKEY, XK_o, incnm, {.i = -1} },
 	{ MODKEY, XK_h, setmf, {.f = -0.05} },
 	{ MODKEY, XK_l, setmf, {.f = +0.05} },
+	{ MODKEY, XK_Left,  swpdir, {.i = 0} },
+	{ MODKEY, XK_Right, swpdir, {.i = 1} },
+	{ MODKEY, XK_Up,    swpdir, {.i = 2} },
+	{ MODKEY, XK_Down,  swpdir, {.i = 3} },
 	{ MODKEY, XK_space, zoom, {0} },
 	{ MODKEY, XK_Tab, view, {0} },
 	{ MODKEY, XK_t, setlt, {.v = &layouts[0]} },
 	{ MODKEY, XK_f, setlt, {.v = &layouts[1]} },
 	{ MODKEY, XK_m, setlt, {.v = &layouts[2]} },
+	{ MODKEY, XK_w, setlt, {.v = &layouts[3]} },
 	{ MODKEY, XK_F11, tglfs, {0} },
 	{ MODKEY|ShiftMask, XK_space, tglfl, {0} },
 	{ MODKEY, XK_0, view, {.ui = ~0} },
 	{ MODKEY|ShiftMask, XK_0, tag, {.ui = ~0} },
+	{ MODKEY|Mod1Mask, XK_0, tglpeek, {.ui = ~0} },
+	{ MODKEY|ControlMask|Mod1Mask, XK_0, pintag, {.ui = ~0} },
+	{ MODKEY|ControlMask|Mod1Mask, XK_grave, pintag, {0} },
 	TAGKEYS(XK_1,0) TAGKEYS(XK_2,1) TAGKEYS(XK_3,2)
 	TAGKEYS(XK_4,3) TAGKEYS(XK_5,4) TAGKEYS(XK_6,5)
 	TAGKEYS(XK_7,6) TAGKEYS(XK_8,7) TAGKEYS(XK_9,8)
